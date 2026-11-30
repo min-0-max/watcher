@@ -1,6 +1,6 @@
 {
   "name": "@parcel/watcher",
-  "version": "2.6.0",
+  "version": "2.6.0-soksak.1",
   "main": "index.js",
   "types": "index.d.ts",
   "repository": {
@@ -32,7 +32,7 @@
     "prebuild": "prebuildify --napi --strip --tag-libc",
     "format": "prettier --write \"./**/*.{js,mjs,json,md,ts,flow}\"",
     "build": "node-gyp rebuild",
-    "install": "node scripts/build-from-source.js",
+    "install": "node-gyp rebuild",
     "test": "mocha"
   },
   "engines": {
