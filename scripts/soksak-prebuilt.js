@@ -1,57 +1,114 @@
-// Packs the built addon of the checkout in the current folder into the prebuilt release file of the soksak fork:
-//   node <tools>/scripts/soksak-prebuilt.js <destination>
-// The current folder is the checkout of the release tag, which can be older than this script.
-// The release file is the package of the source release with build/Release/watcher.node inside it and without the install script,
-// so an installation runs no build and needs no build permission: index.js loads ./build/Release/watcher.node when no platform
-// package is installed, and the manifest names no platform package. node-addon-api builds the addon and is not a dependency of it.
+// Makes the prebuilt release file of the soksak fork from the checkout of a release tag in the current folder, which can be older
+// than this script:
+//   node <tools>/scripts/soksak-prebuilt.js platform <destination>
+//     puts the platform package of the built addon of this machine, @parcel/watcher-<platform>-<arch>[-glibc], into
+//     <destination>/<name of the package>, as the platform packages of the upstream releases hold it (main watcher.node);
+//   node <tools>/scripts/soksak-prebuilt.js pack <folder of platform packages> <destination>
+//     packs parcel-watcher-<version>-prebuilt.tgz: the package of the release without its source and install script, which holds
+//     each platform package at node_modules/@parcel/<name> and lists it in bundleDependencies.
+// index.js of the upstream package requires @parcel/watcher-<platform>-<arch>[-<libc>] first, which resolves to the held platform
+// package, so an installation runs no build, needs no build permission and names no package by an address.
 'use strict';
 const {execFileSync} = require('node:child_process');
-const {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} = require('node:fs');
+const {cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} = require('node:fs');
 const {join, resolve} = require('node:path');
 const {tmpdir} = require('node:os');
 
 const root = process.cwd();
-const destination = process.argv[2];
-if (!destination || process.argv.length !== 3) {
-  process.stderr.write('usage: node <tools>/scripts/soksak-prebuilt.js <destination>\n');
+const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const [mode, ...rest] = process.argv.slice(2);
+const SOURCE_FILES = new Set(['src', 'binding.gyp', 'scripts/build-from-source.js']);
+
+function usage() {
+  process.stderr.write('usage: node <tools>/scripts/soksak-prebuilt.js platform <destination>\n       node <tools>/scripts/soksak-prebuilt.js pack <folder of platform packages> <destination>\n');
   process.exit(2);
 }
-const addon = join(root, 'build', 'Release', 'watcher.node');
-if (!existsSync(addon)) {
-  throw new Error(`${addon}: the addon is not built; run npm run build first`);
-}
-const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-if (manifest.optionalDependencies !== undefined) {
-  throw new Error(`package.json: optionalDependencies ${JSON.stringify(manifest.optionalDependencies)} names platform packages, which the prebuilt release does not use`);
-}
-const work = mkdtempSync(join(tmpdir(), 'soksak-prebuilt-'));
-try {
-  const folder = join(work, 'package');
-  mkdirSync(folder);
-  for (const entry of manifest.files) {
-    if (entry === 'src' || entry === 'binding.gyp' || entry === 'scripts/build-from-source.js') continue;
-    cpSync(join(root, entry), join(folder, entry), {recursive: true});
+
+/** The platform package name of this machine, as index.js of the upstream package requires it. */
+function platformName() {
+  let name = `watcher-${process.platform}-${process.arch}`;
+  if (process.platform === 'linux') {
+    const {MUSL, familySync} = require(require.resolve('detect-libc', {paths: [root]}));
+    name += familySync() === MUSL ? '-musl' : '-glibc';
   }
-  mkdirSync(join(folder, 'build', 'Release'), {recursive: true});
-  cpSync(addon, join(folder, 'build', 'Release', 'watcher.node'));
-  const released = structuredClone(manifest);
-  released.files = released.files.filter((entry) => entry !== 'src' && entry !== 'binding.gyp' && entry !== 'scripts/build-from-source.js');
-  released.files.push('build/Release/watcher.node');
-  released.scripts = {};
-  delete released.dependencies['node-addon-api'];
-  delete released.devDependencies;
-  delete released.husky;
-  delete released['lint-staged'];
-  delete released.binary;
-  released.os = [process.platform];
-  released.cpu = [process.arch];
-  writeFileSync(join(folder, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
-  execFileSync('npm', ['pack', '--pack-destination', work], {cwd: folder, stdio: ['ignore', 'ignore', 'inherit']});
-  const packed = join(work, `parcel-watcher-${manifest.version}.tgz`);
-  const name = `parcel-watcher-${manifest.version}-${process.platform}-${process.arch}.tgz`;
-  mkdirSync(resolve(destination), {recursive: true});
-  renameSync(packed, join(resolve(destination), name));
-  process.stdout.write(`${join(resolve(destination), name)}\n`);
-} finally {
-  rmSync(work, {recursive: true, force: true});
+  return name;
+}
+
+function platform(destination) {
+  const addon = join(root, 'build', 'Release', 'watcher.node');
+  if (!existsSync(addon)) {
+    throw new Error(`${addon}: the addon is not built; run npm run build first`);
+  }
+  const name = platformName();
+  const folder = join(resolve(destination), name);
+  mkdirSync(folder, {recursive: true});
+  cpSync(addon, join(folder, 'watcher.node'));
+  const platformManifest = {
+    name: `@parcel/${name}`,
+    version: manifest.version,
+    main: 'watcher.node',
+    files: ['watcher.node'],
+    license: manifest.license,
+    repository: manifest.repository,
+    os: [process.platform],
+    cpu: [process.arch],
+  };
+  if (process.platform === 'linux') {
+    platformManifest.libc = [name.endsWith('-musl') ? 'musl' : 'glibc'];
+  }
+  writeFileSync(join(folder, 'package.json'), `${JSON.stringify(platformManifest, null, 2)}\n`);
+  cpSync(join(root, 'LICENSE'), join(folder, 'LICENSE'));
+  process.stdout.write(`${folder}\n`);
+}
+
+function pack(platforms, destination) {
+  if (manifest.optionalDependencies !== undefined) {
+    throw new Error(`package.json: optionalDependencies ${JSON.stringify(manifest.optionalDependencies)} names registry platform packages, which the prebuilt release holds itself`);
+  }
+  const names = readdirSync(platforms).filter((name) => name.startsWith('watcher-')).sort();
+  if (names.length === 0) {
+    throw new Error(`${platforms}: no platform package`);
+  }
+  const work = mkdtempSync(join(tmpdir(), 'soksak-prebuilt-'));
+  try {
+    const folder = join(work, 'package');
+    mkdirSync(folder);
+    const released = structuredClone(manifest);
+    released.files = manifest.files.filter((entry) => !SOURCE_FILES.has(entry));
+    for (const entry of released.files) {
+      cpSync(join(root, entry), join(folder, entry), {recursive: true});
+    }
+    released.optionalDependencies = {};
+    for (const name of names) {
+      const held = JSON.parse(readFileSync(join(platforms, name, 'package.json'), 'utf8'));
+      if (held.name !== `@parcel/${name}` || held.version !== manifest.version) {
+        throw new Error(`${join(platforms, name)}: the platform package is ${held.name}@${held.version}, not @parcel/${name}@${manifest.version}`);
+      }
+      cpSync(join(platforms, name), join(folder, 'node_modules', '@parcel', name), {recursive: true});
+      released.optionalDependencies[held.name] = held.version;
+    }
+    released.bundleDependencies = Object.keys(released.optionalDependencies);
+    released.scripts = {};
+    delete released.dependencies['node-addon-api'];
+    delete released.devDependencies;
+    delete released.husky;
+    delete released['lint-staged'];
+    delete released.binary;
+    writeFileSync(join(folder, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
+    execFileSync('npm', ['pack', '--pack-destination', work], {cwd: folder, stdio: ['ignore', 'ignore', 'inherit']});
+    const target = join(resolve(destination), `parcel-watcher-${manifest.version}-prebuilt.tgz`);
+    mkdirSync(resolve(destination), {recursive: true});
+    renameSync(join(work, `parcel-watcher-${manifest.version}.tgz`), target);
+    process.stdout.write(`${target}\n`);
+  } finally {
+    rmSync(work, {recursive: true, force: true});
+  }
+}
+
+if (mode === 'platform' && rest.length === 1) {
+  platform(rest[0]);
+} else if (mode === 'pack' && rest.length === 2) {
+  pack(resolve(rest[0]), rest[1]);
+} else {
+  usage();
 }

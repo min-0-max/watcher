@@ -1,6 +1,7 @@
 name: soksak prebuilt
-# Builds the addon of a soksak release of this fork on macOS arm64, checks the installed release file, and attaches the release
-# file parcel-watcher-<version>-darwin-arm64.tgz to the release. The release file holds the addon and runs no install script.
+# Builds the addon of a soksak release of this fork on macOS arm64 and Linux arm64 (glibc), packs the release file
+# parcel-watcher-<version>-prebuilt.tgz, which holds one platform package for each and runs no install script, checks the installed
+# release file on each platform, and attaches it to the release.
 on:
   release:
     types: [published]
@@ -12,13 +13,17 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
 jobs:
-  darwin-arm64:
-    runs-on: macos-15
-    env:
-      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  build:
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       # The scripts of this workflow come from the commit of the workflow, and the source from the tag, which can be older.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -26,7 +31,7 @@ jobs:
           path: tools
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ env.TAG }}
           path: source
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -42,9 +47,60 @@ jobs:
         run: |
           npm install --ignore-scripts --no-audit --no-fund --no-package-lock
           npm run build
+      - name: Make the platform package
+        working-directory: source
+        run: node ../tools/scripts/soksak-prebuilt.js platform ../platforms
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-${{ matrix.os }}
+          path: platforms
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TAG }}
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.11.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: platform-*
+          path: platforms
+          merge-multiple: true
       - name: Pack the prebuilt release file
         working-directory: source
-        run: node ../tools/scripts/soksak-prebuilt.js ../dist
+        run: node ../tools/scripts/soksak-prebuilt.js pack ../platforms ../dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prebuilt
+          path: dist
+          if-no-files-found: error
+
+  check:
+    needs: pack
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: tools
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.11.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: prebuilt
+          path: dist
       - name: Check the installed release file
         run: |
           project="$RUNNER_TEMP/check"
@@ -53,7 +109,18 @@ jobs:
           npm install --prefix "$project" --no-audit --no-fund "$PWD"/dist/*.tgz
           test ! -e "$project/node_modules/@parcel/watcher/src" || { echo "error: the release file holds the source" >&2; exit 1; }
           node tools/scripts/soksak-check.js "$project"
+
+  attach:
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: prebuilt
+          path: dist
       - name: Attach the release file
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/*.tgz --clobber
+        run: gh release upload "$TAG" dist/*.tgz --clobber -R "$GITHUB_REPOSITORY"
