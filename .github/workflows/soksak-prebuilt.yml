@@ -1,0 +1,59 @@
+name: soksak prebuilt
+# Builds the addon of a soksak release of this fork on macOS arm64, checks the installed release file, and attaches the release
+# file parcel-watcher-<version>-darwin-arm64.tgz to the release. The release file holds the addon and runs no install script.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of the soksak release, v<upstream>-soksak.<n>.
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  darwin-arm64:
+    runs-on: macos-15
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      # The scripts of this workflow come from the commit of the workflow, and the source from the tag, which can be older.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26.11.1
+      - name: Refuse a tag that is not a soksak release
+        working-directory: source
+        run: |
+          case "$TAG" in v*-soksak.*) ;; *) echo "error: $TAG is not a tag of the form v<upstream>-soksak.<n>" >&2; exit 1;; esac
+          version="$(node -p 'require("./package.json").version')"
+          test "v$version" = "$TAG" || { echo "error: package.json version $version does not match the tag $TAG" >&2; exit 1; }
+      - name: Build the addon
+        working-directory: source
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
+          npm run build
+      - name: Pack the prebuilt release file
+        working-directory: source
+        run: node ../tools/scripts/soksak-prebuilt.js ../dist
+      - name: Check the installed release file
+        run: |
+          project="$RUNNER_TEMP/check"
+          mkdir -p "$project"
+          printf '{"name":"check","private":true}\n' > "$project/package.json"
+          npm install --prefix "$project" --no-audit --no-fund "$PWD"/dist/*.tgz
+          test ! -e "$project/node_modules/@parcel/watcher/src" || { echo "error: the release file holds the source" >&2; exit 1; }
+          node tools/scripts/soksak-check.js "$project"
+      - name: Attach the release file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.tgz --clobber
