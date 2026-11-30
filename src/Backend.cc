@@ -19,7 +19,16 @@
 #include "shared/BruteForceBackend.hh"
 
 #include "Backend.hh"
+#include <mutex>
 #include <unordered_map>
+
+// The JavaScript thread finds and inserts shared backends (Backend::getShared), and a libuv worker thread and the thread of a
+// backend erase them (Backend::unref, Backend::release, Backend::handleError), so every access holds this mutex. A thread that
+// holds the mutex of a backend may take this one, and never the reverse.
+static std::mutex& getSharedBackendsMutex() {
+  static std::mutex* sharedBackendsMutex = new std::mutex();
+  return *sharedBackendsMutex;
+}
 
 static std::unordered_map<std::string, std::shared_ptr<Backend>>& getSharedBackends() {
   static std::unordered_map<std::string, std::shared_ptr<Backend>>* sharedBackends = 
@@ -68,23 +77,31 @@ std::shared_ptr<Backend> getBackend(std::string backend) {
   return nullptr;
 }
 
+// Each call takes the backend for one runner, which releases it when it ends (Backend::release): a backend leaves the map only
+// when no runner holds it and it has no subscription, so a subscribe never takes a backend that an unsubscribe in flight removes,
+// and the unsubscribe of its watch finds the same backend.
 std::shared_ptr<Backend> Backend::getShared(std::string backend) {
+  std::unique_lock<std::mutex> lock(getSharedBackendsMutex());
   auto found = getSharedBackends().find(backend);
   if (found != getSharedBackends().end()) {
+    found->second->mUsers++;
     return found->second;
   }
 
   auto result = getBackend(backend);
   if (!result) {
+    lock.unlock();
     return getShared("default");
   }
 
   result->run();
+  result->mUsers++;
   getSharedBackends().emplace(backend, result);
   return result;
 }
 
-void removeShared(Backend *backend) {
+// The caller holds the mutex of the shared backends.
+static void removeShared(Backend *backend) {
   for (auto it = getSharedBackends().begin(); it != getSharedBackends().end(); it++) {
     if (it->second.get() == backend) {
       getSharedBackends().erase(it);
@@ -165,8 +182,20 @@ void Backend::unwatch(WatcherRef watcher) {
   }
 }
 
+// The caller holds the mutex of this backend.
 void Backend::unref() {
-  if (mSubscriptions.size() == 0) {
+  std::unique_lock<std::mutex> lock(getSharedBackendsMutex());
+  if (mUsers == 0 && mSubscriptions.size() == 0) {
+    removeShared(this);
+  }
+}
+
+// Ends the use of one runner that took this backend with getShared.
+void Backend::release() {
+  std::unique_lock<std::mutex> lock(mMutex);
+  std::unique_lock<std::mutex> sharedLock(getSharedBackendsMutex());
+  mUsers--;
+  if (mUsers == 0 && mSubscriptions.size() == 0) {
     removeShared(this);
   }
 }
@@ -182,5 +211,6 @@ void Backend::handleError(std::exception &err) {
     (*it)->notifyError(err);
   }
 
+  std::unique_lock<std::mutex> sharedLock(getSharedBackendsMutex());
   removeShared(this);
 }

@@ -23,12 +23,15 @@ public:
   void watch(WatcherRef watcher);
   void unwatch(WatcherRef watcher);
   void unref();
+  void release();
   void handleWatcherError(WatcherError &err);
 
   std::mutex mMutex;
   std::thread mThread;
 private:
   std::unordered_set<WatcherRef> mSubscriptions;
+  // The runners that took this backend from the shared map and have not ended, guarded by the mutex of that map.
+  size_t mUsers = 0;
   Signal mStartedSignal;
 
   void handleError(std::exception &err);
