@@ -79,7 +79,7 @@ public:
 
   ~WriteSnapshotRunner() {
     watcher->unref();
-    backend->unref();
+    backend->release();
   }
 private:
   std::shared_ptr<Backend> backend;
@@ -107,7 +107,7 @@ public:
 
   ~GetEventsSinceRunner() {
     watcher->unref();
-    backend->unref();
+    backend->release();
   }
 private:
   std::shared_ptr<Backend> backend;
@@ -175,16 +175,26 @@ public:
     watcher->watch(fn.As<Function>());
   }
 
+  // The runner ends on the JavaScript thread: the callbacks of a watch that failed to start are released there, because their
+  // references are values of the JavaScript engine, and the backend is released for this runner.
+  ~SubscribeRunner() {
+    if (failed) {
+      watcher->destroy();
+    }
+    backend->release();
+  }
+
 private:
   WatcherRef watcher;
   std::shared_ptr<Backend> backend;
   FunctionReference callback;
+  bool failed = false;
 
   void execute() override {
     try {
       backend->watch(watcher);
     } catch (std::exception&) {
-      watcher->destroy();
+      failed = true;
       throw;
     }
   }
@@ -201,6 +211,10 @@ public:
 
     backend = getBackend(env, opts);
     shouldUnwatch = watcher->unwatch(fn.As<Function>());
+  }
+
+  ~UnsubscribeRunner() {
+    backend->release();
   }
 
 private:

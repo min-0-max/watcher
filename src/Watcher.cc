@@ -1,4 +1,5 @@
 #include "Watcher.hh"
+#include <mutex>
 #include <unordered_set>
 
 using namespace Napi;
@@ -15,6 +16,14 @@ struct WatcherCompare {
   }
 };
 
+// The JavaScript thread finds and inserts shared watchers (Watcher::getShared) and erases them (Watcher::unwatch), and the
+// thread of a backend erases them when it reports an error (Watcher::notifyError), so every access holds this mutex. A thread
+// that holds the mutex of a watcher may take this one, and never the reverse.
+static std::mutex& getSharedWatchersMutex() {
+  static std::mutex* sharedWatchersMutex = new std::mutex();
+  return *sharedWatchersMutex;
+}
+
 static std::unordered_set<WatcherRef , WatcherHash, WatcherCompare>& getSharedWatchers() {
   static std::unordered_set<WatcherRef , WatcherHash, WatcherCompare>* sharedWatchers = 
     new std::unordered_set<WatcherRef , WatcherHash, WatcherCompare>();
@@ -23,6 +32,7 @@ static std::unordered_set<WatcherRef , WatcherHash, WatcherCompare>& getSharedWa
 
 WatcherRef Watcher::getShared(std::string dir, std::unordered_set<std::string> ignorePaths, std::unordered_set<Glob> ignoreGlobs) {
   WatcherRef watcher = std::make_shared<Watcher>(dir, ignorePaths, ignoreGlobs);
+  std::unique_lock<std::mutex> lock(getSharedWatchersMutex());
   auto found = getSharedWatchers().find(watcher);
   if (found != getSharedWatchers().end()) {
     return *found;
@@ -32,7 +42,8 @@ WatcherRef Watcher::getShared(std::string dir, std::unordered_set<std::string> i
   return watcher;
 }
 
-void removeShared(Watcher *watcher) {
+static void removeShared(Watcher *watcher) {
+  std::unique_lock<std::mutex> lock(getSharedWatchersMutex());
   for (auto it = getSharedWatchers().begin(); it != getSharedWatchers().end(); it++) {
     if (it->get() == watcher) {
       getSharedWatchers().erase(it);
@@ -69,7 +80,8 @@ void Watcher::notify() {
   std::unique_lock<std::mutex> lk(mMutex);
   mCond.notify_all();
 
-  if (mCallbacks.size() > 0 && mEvents.size() > 0) {
+  // A report of lost events can come in a batch that adds no event, and only triggerCallbacks passes it to the callbacks.
+  if (mCallbacks.size() > 0 && (mEvents.size() > 0 || mEvents.hasError())) {
     // We must release our lock before calling into the debouncer
     // to avoid a deadlock: the debouncer thread itself will require
     // our lock from its thread when calling into `triggerCallbacks`
