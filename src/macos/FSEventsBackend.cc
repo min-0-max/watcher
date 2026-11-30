@@ -3,6 +3,7 @@
 #include <string>
 #include <fstream>
 #include <unordered_set>
+#include <memory>
 #include "../Event.hh"
 #include "../Backend.hh"
 #include "./FSEventsBackend.hh"
@@ -38,11 +39,17 @@ bool pathExists(char *path) {
   return res;
 }
 
+// The stream of a watch is stopped and released only by the thread that ends the watch, Backend::unwatch or getEventsSince on
+// a libuv worker thread with the mutex of the backend. FSEventsCallback runs on the run loop thread and may run while that
+// thread stops the stream, so the state of a watch is read and replaced with the atomic operations of shared_ptr, and the
+// callback keeps the state that it read alive while it runs.
 class State: public WatcherState {
 public:
   FSEventStreamRef stream;
   std::shared_ptr<DirTree> tree;
   uint64_t since;
+  // The root of the watch was removed: the callback reports no later event. Only the run loop thread reads and writes it.
+  bool rootRemoved = false;
 };
 
 void FSEventsCallback(
@@ -57,12 +64,12 @@ void FSEventsCallback(
   std::shared_ptr<Watcher>& watcher = *static_cast<std::shared_ptr<Watcher> *>(clientCallBackInfo);
 
   EventList& list = watcher->mEvents;
-  if (watcher->state == nullptr) {
+  auto stateGuard = std::atomic_load(&watcher->state);
+  auto* state = static_cast<State*>(stateGuard.get());
+  if (state == nullptr || state->rootRemoved) {
       return;
   }
 
-  auto stateGuard = watcher->state;
-  auto* state = static_cast<State*>(stateGuard.get());
   uint64_t since = state->since;
   bool deletedRoot = false;
 
@@ -185,10 +192,11 @@ void FSEventsCallback(
     watcher->notify();
   }
 
-  // Stop watching if the root directory was deleted.
+  // Stop watching if the root directory was deleted. The stream stays until the watch ends, which stops and releases it: a
+  // stop here, on the run loop thread without the mutex of the backend, released the stream while the end of the watch on a
+  // libuv worker thread stopped it too (parcel-bundler/watcher#271).
   if (deletedRoot) {
-    stopStream((FSEventStreamRef)streamRef, CFRunLoopGetCurrent());
-    watcher->state = nullptr;
+    state->rootRemoved = true;
   }
 }
 
@@ -257,7 +265,7 @@ void FSEventsBackend::startStream(WatcherRef watcher, FSEventStreamEventId id) {
     throw WatcherError("Error starting FSEvents stream", watcher);
   }
 
-  auto stateGuard = watcher->state;
+  auto stateGuard = std::atomic_load(&watcher->state);
   State* s = static_cast<State*>(stateGuard.get());
   s->tree = std::make_shared<DirTree>(watcher->mDir);
   s->stream = stream;
@@ -310,29 +318,29 @@ void FSEventsBackend::getEventsSince(WatcherRef watcher, std::string *snapshotPa
 
   auto s = std::make_shared<State>();
   s->since = since;
-  watcher->state = s;
+  std::atomic_store(&watcher->state, std::static_pointer_cast<WatcherState>(s));
 
   startStream(watcher, id);
   watcher->wait();
   stopStream(s->stream, mRunLoop);
 
-  watcher->state = nullptr;
+  std::atomic_store(&watcher->state, std::shared_ptr<WatcherState>());
 }
 
 // This function is called by Backend::watch which takes a lock on mMutex
 void FSEventsBackend::subscribe(WatcherRef watcher) {
   auto s = std::make_shared<State>();
   s->since = 0;
-  watcher->state = s;
+  std::atomic_store(&watcher->state, std::static_pointer_cast<WatcherState>(s));
   startStream(watcher, kFSEventStreamEventIdSinceNow);
 }
 
 // This function is called by Backend::unwatch which takes a lock on mMutex
 void FSEventsBackend::unsubscribe(WatcherRef watcher) {
-  auto stateGuard = watcher->state;
+  auto stateGuard = std::atomic_load(&watcher->state);
   State* s = static_cast<State*>(stateGuard.get());
   if (s != nullptr) {
     stopStream(s->stream, mRunLoop);
-    watcher->state = nullptr;
+    std::atomic_store(&watcher->state, std::shared_ptr<WatcherState>());
   }
 }
