@@ -1,5 +1,5 @@
 name: soksak prebuilt
-# Builds the addon of a soksak release of this fork on macOS arm64 and Linux arm64 (glibc), packs the release file
+# Builds the addon of a soksak release of this fork on macOS arm64, Linux arm64 (glibc) and Linux x64 (glibc), packs the release file
 # parcel-watcher-<version>-prebuilt.tgz, which holds one platform package for each and runs no install script, checks the installed
 # release file on each platform, and attaches it to the release.
 on:
@@ -22,7 +22,7 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [macos-15, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       # The scripts of this workflow come from the commit of the workflow, and the source from the tag, which can be older.
@@ -88,7 +88,7 @@ jobs:
     needs: pack
     strategy:
       matrix:
-        os: [macos-15, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
