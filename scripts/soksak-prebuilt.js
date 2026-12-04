@@ -10,8 +10,8 @@
 // package, so an installation runs no build, needs no build permission and names no package by an address.
 'use strict';
 const {execFileSync} = require('node:child_process');
-const {cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} = require('node:fs');
-const {join, resolve} = require('node:path');
+const {cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} = require('node:fs');
+const {dirname, join, resolve} = require('node:path');
 const {tmpdir} = require('node:os');
 
 const root = process.cwd();
@@ -61,6 +61,21 @@ function platform(destination) {
   process.stdout.write(`${folder}\n`);
 }
 
+/**
+ * The command that runs npm: npm itself, or on Windows node with the npm-cli.js that the Node installation holds next to node.exe,
+ * because npm is a .cmd file there, which execFileSync does not start without a shell.
+ */
+function npmCommand() {
+  if (process.platform !== 'win32') {
+    return ['npm', []];
+  }
+  const cli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (!existsSync(cli)) {
+    throw new Error(`${cli}: the npm of this Node installation is not there`);
+  }
+  return [process.execPath, [cli]];
+}
+
 function pack(platforms, destination) {
   if (manifest.optionalDependencies !== undefined) {
     throw new Error(`package.json: optionalDependencies ${JSON.stringify(manifest.optionalDependencies)} names registry platform packages, which the prebuilt release holds itself`);
@@ -95,10 +110,12 @@ function pack(platforms, destination) {
     delete released['lint-staged'];
     delete released.binary;
     writeFileSync(join(folder, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
-    execFileSync('npm', ['pack', '--pack-destination', work], {cwd: folder, stdio: ['ignore', 'ignore', 'inherit']});
+    const [npm, npmArguments] = npmCommand();
+    execFileSync(npm, [...npmArguments, 'pack', '--pack-destination', work], {cwd: folder, stdio: ['ignore', 'ignore', 'inherit']});
     const target = join(resolve(destination), `parcel-watcher-${manifest.version}-prebuilt.tgz`);
     mkdirSync(resolve(destination), {recursive: true});
-    renameSync(join(work, `parcel-watcher-${manifest.version}.tgz`), target);
+    // A copy, not a rename: the temporary folder can be on another file system or drive than the destination.
+    cpSync(join(work, `parcel-watcher-${manifest.version}.tgz`), target);
     process.stdout.write(`${target}\n`);
   } finally {
     rmSync(work, {recursive: true, force: true});
