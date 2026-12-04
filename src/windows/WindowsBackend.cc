@@ -1,3 +1,4 @@
+#include <future>
 #include <string>
 #include <stack>
 #include "../DirTree.hh"
@@ -78,6 +79,7 @@ public:
     mOverlapped.hEvent = this;
     mReadBuffer.resize(DEFAULT_BUF_SIZE);
     mWriteBuffer.resize(DEFAULT_BUF_SIZE);
+    mWatching = mStarted.get_future().share();
 
     mDirectoryHandle = CreateFileW(
       utf8ToUtf16(watcher->mDir).data(),
@@ -113,13 +115,19 @@ public:
     stop();
   }
 
+  // Issues the first read of changes on the backend thread, whose alertable wait runs its completion. The watch reports the changes
+  // that follow this read, so mWatching becomes ready after it, with the error of a read that failed.
   void run() {
     try {
       poll();
-    } catch (WatcherError &err) {
-      mBackend->handleWatcherError(err);
+    } catch (WatcherError &) {
+      mStarted.set_exception(std::current_exception());
+      return;
     }
+    mStarted.set_value();
   }
+
+  std::shared_future<void> mWatching;
 
   void stop() {
     if (mRunning) {
@@ -254,6 +262,7 @@ private:
   std::shared_ptr<DirTree> mTree;
   bool mRunning;
   HANDLE mDirectoryHandle;
+  std::promise<void> mStarted;
   std::vector<BYTE> mReadBuffer;
   std::vector<BYTE> mWriteBuffer;
   OVERLAPPED mOverlapped;
@@ -273,6 +282,14 @@ void WindowsBackend::subscribe(WatcherRef watcher) {
 
   if (!success) {
     throw std::runtime_error("Unable to queue APC");
+  }
+}
+
+// Waits until the first read of changes of the subscription of the watcher is issued, and throws its error when it failed.
+void WindowsBackend::waitUntilWatching(WatcherRef watcher) {
+  auto sub = std::static_pointer_cast<Subscription>(watcher->state);
+  if (sub) {
+    sub->mWatching.get();
   }
 }
 

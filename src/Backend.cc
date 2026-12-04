@@ -143,18 +143,31 @@ Backend::~Backend() {
 }
 
 void Backend::watch(WatcherRef watcher) {
-  std::unique_lock<std::mutex> lock(mMutex);
-  auto res = mSubscriptions.find(watcher);
-  if (res == mSubscriptions.end()) {
-    try {
-      this->subscribe(watcher);
-      mSubscriptions.insert(watcher);
-    } catch (std::exception&) {
-      unref();
-      throw;
+  {
+    std::unique_lock<std::mutex> lock(mMutex);
+    auto res = mSubscriptions.find(watcher);
+    if (res == mSubscriptions.end()) {
+      try {
+        this->subscribe(watcher);
+        mSubscriptions.insert(watcher);
+      } catch (std::exception&) {
+        unref();
+        throw;
+      }
     }
   }
+
+  // A backend that starts a watch on its own thread answers once the watch reports changes. It waits without the mutex, which that
+  // thread takes when a watch fails, and a watch that fails to start is removed and its error thrown.
+  try {
+    this->waitUntilWatching(watcher);
+  } catch (std::exception&) {
+    unwatch(watcher);
+    throw;
+  }
 }
+
+void Backend::waitUntilWatching(WatcherRef watcher) {}
 
 void Backend::unwatch(WatcherRef watcher) {
   std::unique_lock<std::mutex> lock(mMutex);

@@ -17,6 +17,7 @@ public:
   virtual void getEventsSince(WatcherRef watcher, std::string *snapshotPath) = 0;
   virtual void subscribe(WatcherRef watcher) = 0;
   virtual void unsubscribe(WatcherRef watcher) = 0;
+  virtual void waitUntilWatching(WatcherRef watcher);
 
   static std::shared_ptr<Backend> getShared(std::string backend);
 

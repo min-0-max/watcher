@@ -11,6 +11,7 @@ public:
   ~WindowsBackend();
   void subscribe(WatcherRef watcher) override;
   void unsubscribe(WatcherRef watcher) override;
+  void waitUntilWatching(WatcherRef watcher) override;
 private:
   bool mRunning;
 };
