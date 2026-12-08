@@ -68,7 +68,11 @@ WindowsBackend::~WindowsBackend() {
   QueueUserAPC([](__in ULONG_PTR) {}, mThread.native_handle(), (ULONG_PTR)this);
 }
 
-class Subscription: public WatcherState {
+// A subscription is touched only on the backend thread once it is created: that thread issues its reads of changes, runs their
+// completions in its alertable wait and stops it, because CancelIo cancels only the reads that the calling thread issued. While a read
+// is pending the subscription holds itself (mPendingRead), since the system writes the changes into its buffer and queues the
+// completion with its OVERLAPPED even after the read was cancelled; the completion releases that hold.
+class Subscription: public WatcherState, public std::enable_shared_from_this<Subscription> {
 public:
   Subscription(WindowsBackend *backend, WatcherRef watcher, std::shared_ptr<DirTree> tree) {
     mRunning = true;
@@ -154,6 +158,8 @@ public:
       &mOverlapped,
       [](DWORD errorCode, DWORD numBytes, LPOVERLAPPED overlapped) {
         auto subscription = reinterpret_cast<Subscription *>(overlapped->hEvent);
+        // The read has completed, so the subscription lives on this hold until the events are processed; a new read holds it again.
+        std::shared_ptr<Subscription> completed = std::move(subscription->mPendingRead);
         try {
           subscription->processEvents(errorCode);
         } catch (WatcherError &err) {
@@ -165,6 +171,7 @@ public:
     if (!success) {
       throw WatcherError("Failed to read changes", mWatcher);
     }
+    mPendingRead = shared_from_this();
   }
 
   void processEvents(DWORD errorCode) {
@@ -262,6 +269,7 @@ private:
   std::shared_ptr<DirTree> mTree;
   bool mRunning;
   HANDLE mDirectoryHandle;
+  std::shared_ptr<Subscription> mPendingRead;
   std::promise<void> mStarted;
   std::vector<BYTE> mReadBuffer;
   std::vector<BYTE> mWriteBuffer;
@@ -274,13 +282,15 @@ void WindowsBackend::subscribe(WatcherRef watcher) {
   auto sub = std::make_shared<Subscription>(this, watcher, getTree(watcher, false));
   watcher->state = sub;
 
-  // Queue polling for this subscription in the correct thread.
+  // Queue polling for this subscription in the correct thread, which holds the subscription until it ran.
+  auto held = new std::shared_ptr<Subscription>(sub);
   bool success = QueueUserAPC([](__in ULONG_PTR ptr) {
-    Subscription *sub = (Subscription *)ptr;
-    sub->run();
-  }, mThread.native_handle(), (ULONG_PTR)sub.get());
+    std::unique_ptr<std::shared_ptr<Subscription>> sub((std::shared_ptr<Subscription> *)ptr);
+    (*sub)->run();
+  }, mThread.native_handle(), (ULONG_PTR)held);
 
   if (!success) {
+    delete held;
     throw std::runtime_error("Unable to queue APC");
   }
 }
@@ -293,7 +303,23 @@ void WindowsBackend::waitUntilWatching(WatcherRef watcher) {
   }
 }
 
-// This function is called by Backend::unwatch which takes a lock on mMutex
+// This function is called by Backend::unwatch which takes a lock on mMutex. The subscription stops on the backend thread, which
+// issued its read, so the read is cancelled; its completion then releases the last hold of the subscription.
 void WindowsBackend::unsubscribe(WatcherRef watcher) {
+  auto sub = std::static_pointer_cast<Subscription>(watcher->state);
   watcher->state = nullptr;
+  if (!sub) {
+    return;
+  }
+
+  auto held = new std::shared_ptr<Subscription>(sub);
+  bool success = QueueUserAPC([](__in ULONG_PTR ptr) {
+    std::unique_ptr<std::shared_ptr<Subscription>> sub((std::shared_ptr<Subscription> *)ptr);
+    (*sub)->stop();
+  }, mThread.native_handle(), (ULONG_PTR)held);
+
+  if (!success) {
+    delete held;
+    throw std::runtime_error("Unable to queue APC");
+  }
 }
